@@ -42,7 +42,8 @@ h1 { margin: 0; font-size: 30px; letter-spacing: 0.4px; }
   border-radius: 10px;
   padding: 16px 20px;
 }
-.integrity h2 { margin: 0 0 8px; font-size: 16px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--accent); }
+.integrity summary { cursor: pointer; font-size: 16px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.2px; color: var(--accent); }
+.integrity[open ] summary { margin-bottom: 8px; }
 .integrity p { margin: 6px 0; max-width: 110ch; }
 .integrity strong { color: #fff; }
 
