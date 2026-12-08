@@ -1,12 +1,3 @@
-// Token Radar model: fits log10(market cap) on log-features of already-traded
-// protocols — TVL, a quadratic size-curve term, age and chain count — then
-// prices pre-token protocols with the same equation plus a strongly shrunken
-// per-category offset. Each board row also carries an odds-weighted expected
-// value (implied value x Laplace-smoothed peer launch share, net of the farm
-// plan's cost) and a bootstrap rank range. Pure Node standard library,
-// deterministic: every ordering below is either snapshot order or an explicit
-// slug tiebreak, and the bootstrap uses a fixed-seed PRNG.
-
 import { createHash } from "node:crypto";
 
 export interface Proto {
@@ -53,8 +44,8 @@ export interface Ctx {
 const DAY_MS = 86400000;
 
 function utcDay(s: string): number {
-  const [y, m, d] = s.split("-").map(Number);
-  return Date.UTC(y, m - 1, d);
+  const parts = s.split("-");
+  return Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
 }
 
 export function ageDays(p: Proto, asOf: string): number | null {
@@ -63,31 +54,33 @@ export function ageDays(p: Proto, asOf: string): number | null {
 }
 
 export function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const n = s.length;
-  if (n === 0) return 0;
-  const mid = Math.floor(n / 2);
-  return n % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  if (xs.length === 0) return 0;
+  const s = xs.slice().sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  if (s.length % 2 === 1) return s[mid];
+  return (s[mid - 1] + s[mid]) / 2;
 }
 
 export function trainingPool(snap: Snapshot): Proto[] {
   return snap.protocols.filter(
-    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd !== null && p.tvl_usd > 0,
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd !== null && p.tvl_usd > 0
   );
 }
 
 export function buildCtx(snap: Snapshot, train: Proto[]): Ctx {
   const ages: number[] = [];
   const chgs: number[] = [];
-  for (const p of train) {
-    const a = ageDays(p, snap.as_of);
-    if (a !== null) ages.push(a);
-    if (p.change_7d !== null) chgs.push(p.change_7d);
-  }
   const counts = new Map<string, number>();
-  for (const p of train) counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+  for (const p of train) {
+    const age = ageDays(p, snap.as_of);
+    if (age !== null) ages.push(age);
+    if (p.change_7d !== null) chgs.push(p.change_7d);
+    counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+  }
   const bigcats = new Set<string>();
-  for (const [c, n] of counts) if (n >= 6) bigcats.add(c);
+  for (const [cat, n] of counts) {
+    if (n >= 6) bigcats.add(cat);
+  }
   return { asOf: snap.as_of, medAge: median(ages), medChg: median(chgs), bigcats };
 }
 
@@ -99,10 +92,8 @@ export function feats(p: Proto, ctx: Ctx, growth: boolean): number[] {
   const age = ageDays(p, ctx.asOf);
   const ageImp = age === null ? ctx.medAge : age;
   const logTvl = Math.log10(p.tvl_usd as number);
-  // Quadratic size-curve term: the TVL-to-value relation bends at the top of
-  // the size range, and a centred square term lets the fit follow that bend
-  // instead of extrapolating one straight slope through the giants.
-  const sizeCurve = (logTvl - 7.5) * (logTvl - 7.5);
+  const d = logTvl - 7.5;
+  const sizeCurve = d * d;
   const base = [
     1,
     logTvl,
@@ -115,14 +106,11 @@ export function feats(p: Proto, ctx: Ctx, growth: boolean): number[] {
   return [base[0], base[1], base[2], g, base[3], base[4]];
 }
 
-// Solve (X'X + 1e-8 I) w = X'y by Gaussian elimination with partial pivoting.
 export function ols(X: number[][], y: number[]): number[] {
   const k = X[0].length;
   const a: number[][] = [];
-  for (let i = 0; i < k; i++) {
-    a.push(new Array(k + 1).fill(0));
-    a[i][i] += 1e-8;
-  }
+  for (let i = 0; i < k; i++) a.push(new Array<number>(k + 1).fill(0));
+  for (let i = 0; i < k; i++) a[i][i] += 1e-8;
   for (let r = 0; r < X.length; r++) {
     const row = X[r];
     for (let i = 0; i < k; i++) {
@@ -132,8 +120,13 @@ export function ols(X: number[][], y: number[]): number[] {
   }
   for (let col = 0; col < k; col++) {
     let piv = col;
+    let best = Math.abs(a[col][col]);
     for (let r = col + 1; r < k; r++) {
-      if (Math.abs(a[r][col]) > Math.abs(a[piv][col])) piv = r;
+      const v = Math.abs(a[r][col]);
+      if (v > best) {
+        best = v;
+        piv = r;
+      }
     }
     if (piv !== col) {
       const tmp = a[piv];
@@ -149,8 +142,8 @@ export function ols(X: number[][], y: number[]): number[] {
       for (let j = col; j <= k; j++) a[r][j] -= f * a[col][j];
     }
   }
-  const w = new Array(k).fill(0);
-  for (let i = 0; i < k; i++) w[i] = a[i][k] / a[i][i];
+  const w: number[] = [];
+  for (let i = 0; i < k; i++) w.push(a[i][k] / a[i][i]);
   return w;
 }
 
@@ -159,24 +152,25 @@ export function fit(train: Proto[], ctx: Ctx, growth: boolean): Fitted {
   const y = train.map((p) => Math.log10(p.mcap_usd as number));
   const w1 = ols(X, y);
   const residByCat = new Map<string, number[]>();
-  train.forEach((p, i) => {
+  for (let i = 0; i < train.length; i++) {
     let pred = 0;
     for (let j = 0; j < w1.length; j++) pred += w1[j] * X[i][j];
-    const arr = residByCat.get(p.category) ?? [];
+    const cat = train[i].category;
+    let arr = residByCat.get(cat);
+    if (arr === undefined) {
+      arr = [];
+      residByCat.set(cat, arr);
+    }
     arr.push(y[i] - pred);
-    residByCat.set(p.category, arr);
-  });
+  }
   const offsets: Record<string, number> = {};
-  for (const c of [...residByCat.keys()].sort()) {
-    if (!ctx.bigcats.has(c)) continue;
-    const rs = residByCat.get(c) as number[];
-    const mean = rs.reduce((s, v) => s + v, 0) / rs.length;
-    // Shrinkage n/(n+12): with only ~128 training rows, most categories rest
-    // on a handful of protocols, and the earlier gentler shrinkage (n+4) let
-    // small-category noise leak into prices. The stronger pull toward zero
-    // was kept only because it improved BOTH held-out folds and the
-    // walk-forward split against the gentler setting.
-    offsets[c] = mean * (rs.length / (rs.length + 12));
+  for (const cat of [...residByCat.keys()].sort()) {
+    if (!ctx.bigcats.has(cat)) continue;
+    const res = residByCat.get(cat) as number[];
+    const n = res.length;
+    let sum = 0;
+    for (const v of res) sum += v;
+    offsets[cat] = (sum / n) * (n / (n + 12));
   }
   const y2 = train.map((p, i) => y[i] - (offsets[p.category] ?? 0));
   const weights = ols(X, y2);
@@ -197,11 +191,19 @@ export function foldOf(slug: string): number {
   return acc;
 }
 
-function metrics(pairs: { pred: number; actual: number }[]): EvalMetrics {
-  const ratios = pairs.map((x) => x.pred / x.actual);
+interface Pair {
+  pred: number;
+  actual: number;
+}
+
+function metrics(pairs: Pair[]): EvalMetrics {
+  const ratios = pairs.map((q) => q.pred / q.actual);
   const absLogs = ratios.map((r) => Math.abs(Math.log10(r)));
   const medAbs = median(absLogs);
-  const inside = ratios.filter((r) => r >= 0.5 && r <= 2).length;
+  let inside = 0;
+  for (const r of ratios) {
+    if (r >= 0.5 && r <= 2) inside++;
+  }
   return {
     n: pairs.length,
     medianRatio: median(ratios),
@@ -213,13 +215,21 @@ function metrics(pairs: { pred: number; actual: number }[]): EvalMetrics {
 
 function evaluate(model: Fitted, test: Proto[], ctx: Ctx): EvalMetrics {
   return metrics(
-    test.map((p) => ({ pred: predict(p, model, ctx), actual: p.mcap_usd as number })),
+    test.map((p) => ({ pred: predict(p, model, ctx), actual: p.mcap_usd as number }))
   );
 }
 
 export interface Validation {
-  chosen: { heldoutA: EvalMetrics; heldoutB: EvalMetrics; walkForward: EvalMetrics; loo: EvalMetrics };
-  growthVariant: { heldoutA: EvalMetrics; heldoutB: EvalMetrics };
+  chosen: {
+    heldoutA: EvalMetrics;
+    heldoutB: EvalMetrics;
+    walkForward: EvalMetrics;
+    loo: EvalMetrics;
+  };
+  growthVariant: {
+    heldoutA: EvalMetrics;
+    heldoutB: EvalMetrics;
+  };
 }
 
 export function runValidation(train: Proto[], ctx: Ctx): Validation {
@@ -231,26 +241,28 @@ export function runValidation(train: Proto[], ctx: Ctx): Validation {
   const heldoutB = evaluate(fit(trainB, ctx, false), testB, ctx);
   const dated = train
     .filter((p) => p.listed_at !== null)
-    .sort((a, b) =>
-      a.listed_at === b.listed_at
-        ? a.slug < b.slug
-          ? -1
-          : 1
-        : (a.listed_at as string) < (b.listed_at as string)
-          ? -1
-          : 1,
-    );
-  const cut = Math.floor(dated.length * 0.7);
+    .sort((a, b) => {
+      const la = a.listed_at as string;
+      const lb = b.listed_at as string;
+      if (la < lb) return -1;
+      if (la > lb) return 1;
+      if (a.slug < b.slug) return -1;
+      if (a.slug > b.slug) return 1;
+      return 0;
+    });
+  const cut = Math.floor(0.7 * dated.length);
   const walkForward = evaluate(fit(dated.slice(0, cut), ctx, false), dated.slice(cut), ctx);
-  const looPairs: { pred: number; actual: number }[] = [];
+  const pairs: Pair[] = [];
   for (let i = 0; i < train.length; i++) {
     const rest = train.filter((_, j) => j !== i);
-    looPairs.push({ pred: predict(train[i], fit(rest, ctx, false), ctx), actual: train[i].mcap_usd as number });
+    const m = fit(rest, ctx, false);
+    pairs.push({ pred: predict(train[i], m, ctx), actual: train[i].mcap_usd as number });
   }
+  const loo = metrics(pairs);
   const growthA = evaluate(fit(trainA, ctx, true), testA, ctx);
   const growthB = evaluate(fit(trainB, ctx, true), testB, ctx);
   return {
-    chosen: { heldoutA, heldoutB, walkForward, loo: metrics(looPairs) },
+    chosen: { heldoutA, heldoutB, walkForward, loo },
     growthVariant: { heldoutA: growthA, heldoutB: growthB },
   };
 }
@@ -261,24 +273,29 @@ export interface PeerRec {
   share: number;
 }
 
-export function peerTable(snap: Snapshot): { byCat: Map<string, { traded: number; total: number }>; global: { traded: number; total: number } } {
+export interface PeerTable {
+  byCat: Map<string, { traded: number; total: number }>;
+  global: { traded: number; total: number };
+}
+
+export function peerTable(snap: Snapshot): PeerTable {
   const byCat = new Map<string, { traded: number; total: number }>();
   let gTraded = 0;
   for (const p of snap.protocols) {
     const traded = p.gecko_id !== null || p.symbol !== null;
     if (traded) gTraded++;
-    const rec = byCat.get(p.category) ?? { traded: 0, total: 0 };
-    rec.total++;
-    if (traded) rec.traded++;
-    byCat.set(p.category, rec);
+    let rec = byCat.get(p.category);
+    if (rec === undefined) {
+      rec = { traded: 0, total: 0 };
+      byCat.set(p.category, rec);
+    }
+    rec.total += 1;
+    if (traded) rec.traded += 1;
   }
   return { byCat, global: { traded: gTraded, total: snap.protocols.length } };
 }
 
-export function peerFor(
-  category: string,
-  table: { byCat: Map<string, { traded: number; total: number }>; global: { traded: number; total: number } },
-): PeerRec {
+export function peerFor(category: string, table: PeerTable): PeerRec {
   const rec = table.byCat.get(category);
   const use = rec !== undefined && rec.total >= 8 ? rec : table.global;
   return { traded: use.traded, total: use.total, share: use.traded / use.total };
@@ -294,7 +311,16 @@ const EXCLUDED_CATS = new Set([
 ]);
 const VERSION_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const DERIV_WORD_RE = /\b(wrapped|staked|staking)\b/i;
-const EXCHANGE_PREFIXES = ["Binance", "Coinbase", "Bybit", "Kraken", "Bitget", "OKX", "Bitfinex", "Gemini"];
+const EXCHANGE_PREFIXES = [
+  "Binance",
+  "Coinbase",
+  "Bybit",
+  "Kraken",
+  "Bitget",
+  "OKX",
+  "Bitfinex",
+  "Gemini",
+];
 
 export function asideReason(p: Proto): string | null {
   if (EXCLUDED_CATS.has(p.category)) return `excluded category: ${p.category}`;
@@ -307,8 +333,7 @@ export function asideReason(p: Proto): string | null {
 }
 
 export function isEligible(p: Proto): boolean {
-  if (p.gecko_id !== null || p.symbol !== null) return false;
-  return asideReason(p) === null;
+  return p.gecko_id === null && p.symbol === null && asideReason(p) === null;
 }
 
 export interface Costs {
@@ -319,7 +344,14 @@ export interface Costs {
   total: number;
 }
 
-const ARCHETYPES: Record<string, { setup: number; monthly: number; weeks: number; capital: number }> = {
+interface Arch {
+  setup: number;
+  monthly: number;
+  weeks: number;
+  capital: number;
+}
+
+const ARCHETYPES: Record<string, Arch> = {
   Dexs: { setup: 40, monthly: 25, weeks: 6, capital: 500 },
   Lending: { setup: 35, monthly: 15, weeks: 8, capital: 1000 },
   Yield: { setup: 25, monthly: 10, weeks: 8, capital: 500 },
@@ -329,32 +361,28 @@ const ARCHETYPES: Record<string, { setup: number; monthly: number; weeks: number
   CDP: { setup: 35, monthly: 15, weeks: 8, capital: 1000 },
   "Basis Trading": { setup: 45, monthly: 40, weeks: 6, capital: 1500 },
 };
-const DEFAULT_ARCH = { setup: 20, monthly: 10, weeks: 6, capital: 250 };
+const DEFAULT_ARCH: Arch = { setup: 20, monthly: 10, weeks: 6, capital: 250 };
 
 export function costsFor(p: Proto): Costs {
   const a = ARCHETYPES[p.category] ?? DEFAULT_ARCH;
   const setup = a.setup + 8 * Math.min(Math.max(p.chains.length - 1, 0), 5);
   const months = Math.ceil(a.weeks / 4);
-  return { setup, monthly: a.monthly, weeks: a.weeks, capital: a.capital, total: setup + a.monthly * months };
+  return {
+    setup,
+    monthly: a.monthly,
+    weeks: a.weeks,
+    capital: a.capital,
+    total: setup + a.monthly * months,
+  };
 }
-
-const ACTIVITY: Record<string, string> = {
-  Dexs: "swap between the main pairs and add two-sided liquidity",
-  Lending: "supply collateral and run a conservative borrow loop",
-  Yield: "deposit into the flagship vaults and compound the yield",
-  Derivatives: "trade the main perpetual markets with small, hedged size",
-  "Risk Curators": "allocate into the curated vaults and track curator risk scores",
-  "Onchain Capital Allocator": "allocate into the managed strategies and follow the allocation reports",
-  CDP: "open a collateral position and mint against it within safe ratios",
-  "Basis Trading": "run delta-neutral basis positions across spot and perpetuals",
-};
 
 export function fmtUsd(n: number): string {
   const s = String(Math.round(Math.abs(n)));
   let out = "";
   for (let i = 0; i < s.length; i++) {
-    if (i > 0 && (s.length - i) % 3 === 0) out += ",";
     out += s[i];
+    const remaining = s.length - i - 1;
+    if (remaining > 0 && remaining % 3 === 0) out += ",";
   }
   return (n < 0 ? "-$" : "$") + out;
 }
@@ -366,11 +394,33 @@ export function verdictFor(implied: number, peerShare: number): string {
   return "SKIP";
 }
 
-export function farmSteps(p: Proto, peer: PeerRec, implied: number, verdict: string, costs: Costs): string[] {
+const ACTIVITY: Record<string, string> = {
+  Dexs: "swap between the main pairs and add two-sided liquidity",
+  Lending: "supply collateral and run a conservative borrow loop",
+  Yield: "deposit into the flagship vaults and compound the yield",
+  Derivatives: "trade the main perpetual markets with small, hedged size",
+  "Risk Curators": "allocate into the curated vaults and track curator risk scores",
+  "Onchain Capital Allocator":
+    "allocate into the managed strategies and follow the allocation reports",
+  CDP: "open a collateral position and mint against it within safe ratios",
+  "Basis Trading": "run delta-neutral basis positions across spot and perpetuals",
+};
+const DEFAULT_ACTIVITY = "use the core protocol flows end to end";
+
+export function farmSteps(
+  p: Proto,
+  peer: PeerRec,
+  implied: number,
+  verdict: string,
+  costs: Costs
+): string[] {
   const main = p.chains[0] ?? "its main chain";
-  const act = ACTIVITY[p.category] ?? "use the core protocol flows end to end";
+  const act = ACTIVITY[p.category] ?? DEFAULT_ACTIVITY;
   const tvl = fmtUsd(p.tvl_usd ?? 0);
-  const chg = p.change_7d === null ? "no 7d change reading" : `a 7d change of ${p.change_7d.toFixed(1)}%`;
+  const chg =
+    p.change_7d === null
+      ? "no 7d change reading"
+      : `a 7d change of ${p.change_7d.toFixed(1)}%`;
   const months = Math.ceil(costs.weeks / 4);
   return [
     `Prepare a dedicated wallet and bridge funds to ${main}, the main chain of ${p.name} (${p.chains.length} chain${p.chains.length === 1 ? "" : "s"} total, TVL ${tvl}). Budget the one-off setup cost of ${fmtUsd(costs.setup)} and allow 2 days for bridging, approvals and test transactions.`,
@@ -381,8 +431,6 @@ export function farmSteps(p: Proto, peer: PeerRec, implied: number, verdict: str
   ];
 }
 
-// Deterministic PRNG (mulberry32) so bootstrap output is byte-identical
-// across repeated runs on the same snapshot.
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -394,15 +442,11 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-// Bootstrap rank ranges: refit the model on resampled training pools and
-// record where each target protocol lands. The 10th-90th percentile band is
-// the board's honest uncertainty about a row's rank — a point rank alone
-// would claim precision the fit does not have.
 export function bootstrapRankRanges(
   train: Proto[],
   ctx: Ctx,
   targets: Proto[],
-  rounds: number,
+  rounds: number
 ): { lo: number; hi: number }[] {
   const rand = mulberry32(20261114);
   const rankLists: number[][] = targets.map(() => []);
@@ -413,15 +457,16 @@ export function bootstrapRankRanges(
     }
     const m = fit(sample, ctx, false);
     const preds = targets.map((p) => predict(p, m, ctx));
-    const order = targets
-      .map((_, i) => i)
-      .sort((x, y) => preds[y] - preds[x] || (targets[x].slug < targets[y].slug ? -1 : 1));
-    order.forEach((ti, pos) => {
-      rankLists[ti].push(pos + 1);
-    });
+    const order = targets.map((_, i) => i);
+    order.sort(
+      (x, y) => preds[y] - preds[x] || (targets[x].slug < targets[y].slug ? -1 : 1)
+    );
+    for (let pos = 0; pos < order.length; pos++) {
+      rankLists[order[pos]].push(pos + 1);
+    }
   }
-  return rankLists.map((rs) => {
-    const s = [...rs].sort((a, b) => a - b);
+  return rankLists.map((list) => {
+    const s = list.slice().sort((a, b) => a - b);
     const lo = s[Math.min(s.length - 1, Math.floor(0.1 * s.length))];
     const hi = s[Math.min(s.length - 1, Math.floor(0.9 * s.length))];
     return { lo, hi };
@@ -439,7 +484,14 @@ export interface BoardRow {
   ageDays: number | null;
   watchlist: boolean;
   peer: PeerRec;
-  terms: { intercept: number; tvlTerm: number; quadTerm: number; ageTerm: number; chainsTerm: number; catOffset: number };
+  terms: {
+    intercept: number;
+    tvlTerm: number;
+    quadTerm: number;
+    ageTerm: number;
+    chainsTerm: number;
+    catOffset: number;
+  };
   implied_value_usd: number;
   ev_usd: number;
   net_ev_usd: number;
@@ -448,6 +500,20 @@ export interface BoardRow {
   verdict: string;
   costs: Costs;
   farm_steps: string[];
+}
+
+export interface LiveRow {
+  slug: string;
+  name: string;
+  category: string;
+  tvl_usd: number | null;
+  mcap_usd: number | null;
+}
+
+export interface AsideRow {
+  slug: string;
+  name: string;
+  reason: string | null;
 }
 
 export interface Board {
@@ -471,8 +537,8 @@ export interface Board {
     validation: Validation;
   };
   rows: BoardRow[];
-  live: { slug: string; name: string; category: string; tvl_usd: number | null; mcap_usd: number | null }[];
-  setAside: { slug: string; name: string; reason: string }[];
+  live: LiveRow[];
+  setAside: AsideRow[];
 }
 
 export function buildBoard(snap: Snapshot): Board {
@@ -482,21 +548,18 @@ export function buildBoard(snap: Snapshot): Board {
   const validation = runValidation(train, ctx);
   const table = peerTable(snap);
   const watch = new Set(snap.watchlist);
-  const eligible = snap.protocols.filter((p) => isEligible(p));
+  const eligible = snap.protocols.filter(isEligible);
   const ranges = bootstrapRankRanges(train, ctx, eligible, 120);
-  const rows: BoardRow[] = [];
-  eligible.forEach((p, idx) => {
+  const rows: BoardRow[] = eligible.map((p, idx) => {
     const peer = peerFor(p.category, table);
     const implied = Math.max(1, Math.round(predict(p, model, ctx)));
     const verdict = verdictFor(implied, peer.share);
     const costs = costsFor(p);
     const age = ageDays(p, snap.as_of);
     const f = feats(p, ctx, false);
-    // Laplace-smoothed launch share: a category with 2 of 2 traded should not
-    // price a launch as certain, nor 0 of 30 as impossible.
     const evShare = (peer.traded + 1) / (peer.total + 2);
     const ev = Math.max(1, Math.round(implied * evShare));
-    rows.push({
+    return {
       slug: p.slug,
       name: p.name,
       rank: 0,
@@ -523,20 +586,31 @@ export function buildBoard(snap: Snapshot): Board {
       verdict,
       costs,
       farm_steps: farmSteps(p, peer, implied, verdict, costs),
-    });
+    };
   });
-  rows.sort((a, b) => b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1));
+  rows.sort(
+    (a, b) =>
+      b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1)
+  );
   rows.forEach((r, i) => {
     r.rank = i + 1;
   });
-  const live = snap.protocols
+  const bySlug = (a: { slug: string }, b: { slug: string }): number =>
+    a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+  const live: LiveRow[] = snap.protocols
     .filter((p) => p.gecko_id !== null || p.symbol !== null)
-    .map((p) => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd }))
-    .sort((a, b) => (a.slug < b.slug ? -1 : 1));
-  const setAside = snap.protocols
+    .map((p) => ({
+      slug: p.slug,
+      name: p.name,
+      category: p.category,
+      tvl_usd: p.tvl_usd,
+      mcap_usd: p.mcap_usd,
+    }))
+    .sort(bySlug);
+  const setAside: AsideRow[] = snap.protocols
     .filter((p) => p.gecko_id === null && p.symbol === null && !isEligible(p))
-    .map((p) => ({ slug: p.slug, name: p.name, reason: asideReason(p) as string }))
-    .sort((a, b) => (a.slug < b.slug ? -1 : 1));
+    .map((p) => ({ slug: p.slug, name: p.name, reason: asideReason(p) }))
+    .sort(bySlug);
   const covered = rows.filter((r) => r.watchlist).length;
   return {
     as_of: snap.as_of,
@@ -563,4 +637,3 @@ export function buildBoard(snap: Snapshot): Board {
     setAside,
   };
 }
-

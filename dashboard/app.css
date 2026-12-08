@@ -74,7 +74,7 @@ h1 { margin: 0; font-size: 30px; letter-spacing: 0.4px; }
 .controls input[type="search"] { min-width: 230px; }
 .check { color: var(--muted); display: flex; gap: 6px; align-items: center; }
 .count { color: var(--muted); margin-left: auto; }
-.hint { margin: 4px 32px 0; color: var(--muted); font-size: 13.5px; }
+.hint, .legend { margin: 4px 32px 0; color: var(--muted); font-size: 13.5px; }
 
 main { padding: 10px 32px 8px; }
 
@@ -130,12 +130,13 @@ tbody tr.selected { background: rgba(47, 230, 168, 0.12); }
 
 body.detail-focus .integrity,
 body.detail-focus .kpis,
+body.detail-focus .legend,
 body.detail-focus .hint { display: none; }
 body.detail-focus .detail { margin-top: 4px; }
 
 @media (max-width: 900px) {
   .top, main { padding-left: 16px; padding-right: 16px; }
-  .integrity, .kpis, .controls, .hint { margin-left: 16px; margin-right: 16px; }
+  .integrity, .kpis, .controls, .hint, .legend { margin-left: 16px; margin-right: 16px; }
   th:nth-child(3), td:nth-child(3) { display: none; }
   th:nth-child(10), td:nth-child(10) { display: none; }
 }

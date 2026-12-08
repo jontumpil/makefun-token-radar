@@ -1,22 +1,28 @@
-// Token Radar entry point: reads a snapshot, builds the board, self-checks
-// it, and writes board.json, data.js, the dashboard, screenshots and a
-// dossier into the output directory. Byte-identical across repeated runs.
-// The board prices pre-token protocols with a size-curve log-log fit, and
-// every row carries an odds-weighted expected value and a bootstrap rank
-// range alongside the implied value.
-
-import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildBoard, type Board, type BoardRow, type Snapshot } from "./lib/model.ts";
+import { buildBoard } from "./lib/model.ts";
+import type { Board, BoardRow, Snapshot } from "./lib/model.ts";
 import { buildDossier } from "./vendor/makefun-board.ts";
 
 function parseArgs(argv: string[]): { input: string; output: string } {
   let input = "/input";
   let output = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--input" && i + 1 < argv.length) input = argv[++i];
-    else if (argv[i] === "--output" && i + 1 < argv.length) output = argv[++i];
+    if (argv[i] === "--input" && i + 1 < argv.length) {
+      input = argv[i + 1];
+      i++;
+    } else if (argv[i] === "--output" && i + 1 < argv.length) {
+      output = argv[i + 1];
+      i++;
+    }
   }
   return { input, output };
 }
@@ -26,16 +32,17 @@ function loadSnapshot(input: string): Snapshot {
   return JSON.parse(readFileSync(path, "utf8")) as Snapshot;
 }
 
-// Self-check required by the board contract; returns the first problem found.
 export function boardIssue(board: Board, snap: Snapshot): string | null {
-  const rows = board.rows;
-  if (rows.length < 100 || rows.length > 4000) return `row count ${rows.length} outside 100..4000`;
-  const known = new Set(snap.protocols.map((p) => p.slug));
+  const rows: BoardRow[] = board.rows;
+  if (rows.length < 100 || rows.length > 4000) {
+    return `row count ${rows.length} outside 100..4000`;
+  }
+  const snapSlugs = new Set(snap.protocols.map((p) => p.slug));
   const seen = new Set<string>();
-  for (const r of rows) {
-    if (seen.has(r.slug)) return `duplicate slug ${r.slug}`;
-    seen.add(r.slug);
-    if (!known.has(r.slug)) return `slug ${r.slug} not in snapshot`;
+  for (const row of rows) {
+    if (seen.has(row.slug)) return `duplicate slug ${row.slug}`;
+    seen.add(row.slug);
+    if (!snapSlugs.has(row.slug)) return `slug ${row.slug} not in snapshot`;
   }
   for (let i = 0; i < rows.length; i++) {
     if (rows[i].rank !== i + 1) return `rank sequence broken at index ${i}`;
@@ -43,33 +50,44 @@ export function boardIssue(board: Board, snap: Snapshot): string | null {
       return `implied value rises at rank ${rows[i].rank}`;
     }
   }
+  const rowSlugs = new Set(rows.map((r) => r.slug));
   for (const slug of snap.watchlist) {
-    if (!seen.has(slug)) return `watchlist slug ${slug} missing from board`;
+    if (!rowSlugs.has(slug)) return `watchlist slug ${slug} missing from board`;
   }
-  for (const r of rows as BoardRow[]) {
-    if (!Array.isArray(r.farm_steps) || r.farm_steps.length < 3 || r.farm_steps.length > 12) {
-      return `farm_steps count off for ${r.slug}`;
+  for (const row of rows) {
+    const steps = row.farm_steps;
+    if (!Array.isArray(steps) || steps.length < 3 || steps.length > 12) {
+      return `farm_steps count off for ${row.slug}`;
     }
-    for (const s of r.farm_steps) {
-      const t = s.trim();
-      if (t.length < 20 || t.length > 600) return `farm step length ${t.length} for ${r.slug}`;
+    for (const step of steps) {
+      const len = step.trim().length;
+      if (len < 20 || len > 600) return `farm step length ${len} for ${row.slug}`;
     }
-    if (!Number.isInteger(r.implied_value_usd) || r.implied_value_usd <= 0 || r.implied_value_usd > 1e14) {
-      return `implied value invalid for ${r.slug}`;
+    const v = row.implied_value_usd;
+    if (!Number.isInteger(v) || v <= 0 || v > 1e14) {
+      return `implied value invalid for ${row.slug}`;
     }
   }
-  if (rows.length > 0 && rows.every((r) => r.implied_value_usd === rows[0].implied_value_usd)) {
+  if (
+    rows.length > 0 &&
+    rows.every((r) => r.implied_value_usd === rows[0].implied_value_usd)
+  ) {
     return "all implied values are identical";
   }
   return null;
 }
 
-function fmtMetric(label: string, m: { n: number; medianRatio: number; medianAbsLog10: number; typicalMultiple: number; within2x: number }): string {
-  return (
-    `  ${label}: n=${m.n} median pred/actual=${m.medianRatio.toFixed(3)} ` +
-    `median |log10 err|=${m.medianAbsLog10.toFixed(3)} typical multiple=${m.typicalMultiple.toFixed(2)}x ` +
-    `within [0.5, 2]=${(m.within2x * 100).toFixed(1)}%`
-  );
+import type { EvalMetrics } from "./lib/model.ts";
+
+function fmtMetric(label: string, m: EvalMetrics): string {
+  return `  ${label}: n=${m.n} median pred/actual=${m.medianRatio.toFixed(3)} median |log10 err|=${m.medianAbsLog10.toFixed(3)} typical multiple=${m.typicalMultiple.toFixed(2)}x within [0.5, 2]=${(m.within2x * 100).toFixed(1)}%`;
+}
+
+function medianOf(xs: number[]): number {
+  const s = xs.slice().sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  if (s.length % 2 === 1) return s[mid];
+  return Math.round((s[mid - 1] + s[mid]) / 2);
 }
 
 function main(): void {
@@ -82,8 +100,14 @@ function main(): void {
     process.exit(1);
   }
   mkdirSync(output, { recursive: true });
-  writeFileSync(join(output, "board.json"), JSON.stringify({ rows: board.rows }, null, 2) + "\n");
-  writeFileSync(join(output, "data.js"), `window.RADAR = ${JSON.stringify(board, null, 2)};\n`);
+  writeFileSync(
+    join(output, "board.json"),
+    JSON.stringify({ rows: board.rows }, null, 2) + "\n"
+  );
+  writeFileSync(
+    join(output, "data.js"),
+    `window.RADAR = ${JSON.stringify(board, null, 2)};\n`
+  );
   const root = dirname(fileURLToPath(import.meta.url));
   for (const dir of ["dashboard", "screenshots"]) {
     const src = join(root, dir);
@@ -97,45 +121,40 @@ function main(): void {
   writeFileSync(join(output, "dossier.json"), dossier);
 
   const c = board.counts;
-  const v = board.model.validation;
-  const verdicts = new Map<string, number>();
-  for (const r of board.rows) verdicts.set(r.verdict, (verdicts.get(r.verdict) ?? 0) + 1);
-  const impliedSorted = board.rows.map((r) => r.implied_value_usd).sort((a, b) => a - b);
-  const mid = Math.floor(impliedSorted.length / 2);
-  const medImplied =
-    impliedSorted.length % 2 === 1
-      ? impliedSorted[mid]
-      : Math.round((impliedSorted[mid - 1] + impliedSorted[mid]) / 2);
   console.log("token-radar board built");
   console.log(`as_of=${board.as_of} floor_usd=${board.floor_usd}`);
   console.log(
-    `scanned=${c.scanned} traded=${c.traded} pre-token=${c.preToken} board rows=${c.boardRows} set aside=${c.setAside}`,
+    `scanned=${c.scanned} traded=${c.traded} pre-token=${c.preToken} board rows=${c.boardRows} set aside=${c.setAside}`
   );
   console.log(`watchlist covered=${c.watchlistCovered}/${c.watchlist}`);
   console.log(`model trained on=${board.model.trainedOn} protocols`);
   console.log("validation:");
+  const v = board.model.validation;
   console.log(fmtMetric("held-out A (fold 0)", v.chosen.heldoutA));
   console.log(fmtMetric("held-out B (fold 2)", v.chosen.heldoutB));
   console.log(fmtMetric("walk-forward (first 70% by listing date)", v.chosen.walkForward));
   console.log(fmtMetric("leave-one-out", v.chosen.loo));
   console.log(fmtMetric("growth variant held-out A", v.growthVariant.heldoutA));
   console.log(fmtMetric("growth variant held-out B", v.growthVariant.heldoutB));
+  const counts = new Map<string, number>();
+  for (const row of board.rows) {
+    counts.set(row.verdict, (counts.get(row.verdict) ?? 0) + 1);
+  }
   console.log(
-    `verdicts: FARM FIRST=${verdicts.get("FARM FIRST") ?? 0} FARM=${verdicts.get("FARM") ?? 0} ` +
-      `WATCH=${verdicts.get("WATCH") ?? 0} SKIP=${verdicts.get("SKIP") ?? 0}`,
+    `verdicts: FARM FIRST=${counts.get("FARM FIRST") ?? 0} FARM=${counts.get("FARM") ?? 0} WATCH=${counts.get("WATCH") ?? 0} SKIP=${counts.get("SKIP") ?? 0}`
   );
+  const medImplied = medianOf(board.rows.map((r) => r.implied_value_usd));
   console.log(`median implied=$${medImplied.toLocaleString("en-US")}`);
-  console.log(`top row: #1 ${board.rows[0].slug} implied=$${board.rows[0].implied_value_usd.toLocaleString("en-US")}`);
-  const evSorted = board.rows.map((r) => r.ev_usd).sort((a, b) => a - b);
-  const evMid = Math.floor(evSorted.length / 2);
-  const medEv =
-    evSorted.length % 2 === 1 ? evSorted[evMid] : Math.round((evSorted[evMid - 1] + evSorted[evMid]) / 2);
-  const topEv = [...board.rows].sort((a, b) => b.ev_usd - a.ev_usd)[0];
-  console.log(`median expected value=$${medEv.toLocaleString("en-US")}`);
+  const top = board.rows[0];
   console.log(
-    `top expected value: ${topEv.slug} ev=$${topEv.ev_usd.toLocaleString("en-US")} net=$${topEv.net_ev_usd.toLocaleString("en-US")} rank range ${topEv.rank_lo}-${topEv.rank_hi}`,
+    `top row: #1 ${top.slug} implied=$${top.implied_value_usd.toLocaleString("en-US")}`
+  );
+  const medEv = medianOf(board.rows.map((r) => r.ev_usd));
+  console.log(`median expected value=$${medEv.toLocaleString("en-US")}`);
+  const topEv = board.rows.slice().sort((a, b) => b.ev_usd - a.ev_usd)[0];
+  console.log(
+    `top expected value: ${topEv.slug} ev=$${topEv.ev_usd.toLocaleString("en-US")} net=$${topEv.net_ev_usd.toLocaleString("en-US")} rank range ${topEv.rank_lo}-${topEv.rank_hi}`
   );
 }
 
 main();
-
