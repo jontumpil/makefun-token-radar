@@ -112,6 +112,8 @@
         "<td class=\"num\">" + fmtAge(r.ageDays) + "</td>" +
         "<td class=\"num\">" + r.peer.traded + "/" + r.peer.total + " (" + Math.round(r.peer.share * 100) + "%)</td>" +
         "<td class=\"num\">" + fmtUsd(r.implied_value_usd) + "</td>" +
+        "<td class=\"num\">" + fmtUsd(r.ev_usd) + "</td>" +
+        "<td class=\"num range\">" + r.rank_lo + "–" + r.rank_hi + "</td>" +
         "<td><span class=\"badge " + badgeClass(r.verdict) + "\">" + esc(r.verdict) + "</span></td>" +
         "</tr>";
     });
@@ -140,7 +142,7 @@
     var panel = $("detail");
     if (!r) { panel.className = "detail hidden"; panel.innerHTML = ""; return; }
     var t = r.terms;
-    var sum = t.intercept + t.tvlTerm + t.ageTerm + t.chainsTerm + t.catOffset;
+    var sum = t.intercept + t.tvlTerm + t.quadTerm + t.ageTerm + t.chainsTerm + t.catOffset;
     var months = Math.ceil(r.costs.weeks / 4);
     var stepsHtml = r.farm_steps.map(function (s) { return "<li>" + esc(s) + "</li>"; }).join("");
     panel.innerHTML =
@@ -154,6 +156,7 @@
       "<div class=\"terms\">" +
       "<div class=\"term\"><div class=\"t-label\">Intercept</div><div class=\"t-val\">" + t.intercept.toFixed(3) + "</div></div>" +
       "<div class=\"term\"><div class=\"t-label\">TVL term</div><div class=\"t-val\">" + t.tvlTerm.toFixed(3) + "</div></div>" +
+      "<div class=\"term\"><div class=\"t-label\">Size-curve term</div><div class=\"t-val\">" + t.quadTerm.toFixed(3) + "</div></div>" +
       "<div class=\"term\"><div class=\"t-label\">Age term</div><div class=\"t-val\">" + t.ageTerm.toFixed(3) + "</div></div>" +
       "<div class=\"term\"><div class=\"t-label\">Chains term</div><div class=\"t-val\">" + t.chainsTerm.toFixed(3) + "</div></div>" +
       "<div class=\"term\"><div class=\"t-label\">Category offset</div><div class=\"t-val\">" + t.catOffset.toFixed(3) + "</div></div>" +
@@ -165,6 +168,11 @@
       (r.verdict === "FARM FIRST"
         ? "That record, with an implied value at or above $25,000,000, earns the FARM FIRST verdict."
         : "The verdict follows the implied value bands, with the peer record gating FARM FIRST.") + "</p>" +
+      "<h4>Expected value and rank range</h4>" +
+      "<p>Weighting the implied value by the smoothed launch share of its category gives an expected value of " +
+      fmtUsd(r.ev_usd) + "; net of this plan's " + fmtUsd(r.costs.total) + " cost, " + fmtUsd(r.net_ev_usd) + ". " +
+      "Across 120 bootstrap refits of the model, this row's rank lands between #" + r.rank_lo +
+      " and #" + r.rank_hi + " (10th–90th percentile) — treat the point rank as the middle of that band, not as exact.</p>" +
       "<h4>Farm plan (estimate)</h4>" +
       "<ol class=\"plan\">" + stepsHtml + "</ol>" +
       "<p class=\"plan-total\">Plan cost: setup " + fmtUsd(r.costs.setup) + " + " +

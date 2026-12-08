@@ -20,8 +20,12 @@
 <section class="integrity" id="integrity">
   <h2>How this board earns trust</h2>
   <p>The pricing model is fitted on <strong id="trained-on">—</strong> already-traded protocols
-  (log-log OLS on TVL, age and chain count, plus a shrunken category offset). Out of sample it is
-  honest about its error: held-out A typical multiple <strong id="val-a">—</strong>,
+  (log-log fit on TVL with a quadratic size-curve term, age and chain count, plus a category offset
+  shrunk hard toward zero at n/(n+12)). Two changes from the previous version of this board — the
+  size-curve term and the stronger offset shrinkage — were kept only because each improved
+  <em>both</em> held-out folds and the walk-forward split; a robust-loss (Huber) refit and a
+  median-offset variant were tested on the same folds and rejected for failing that gate.
+  Out of sample the chosen model is honest about its error: held-out A typical multiple <strong id="val-a">—</strong>,
   held-out B <strong id="val-b">—</strong>, walk-forward <strong id="val-wf">—</strong>,
   leave-one-out <strong id="val-loo">—</strong>.</p>
   <p>A growth variant (adding 7d change as a feature) was tested on the same held-out folds
@@ -31,6 +35,11 @@
   + <span id="acct-board">—</span> on this board + <span id="acct-aside">—</span> set aside
   (wrapped / staked / bridged / versioned / exchange-branded names and excluded categories).
   Every implied value below is this board's own claim, produced by the model above — not a market price.</p>
+  <p>Each row also carries an <strong>expected value</strong>: implied value weighted by its category's
+  launch record (Laplace-smoothed, so a 2-of-2 category is not treated as a certainty), shown net of the
+  row's farm-plan cost in the detail view. The <strong>rank range</strong> is the 10th–90th percentile of
+  the row's rank across 120 bootstrap refits of the model — the board's stated uncertainty about its own
+  ordering, not decoration.</p>
 </section>
 
 <section class="kpis" id="kpis">
@@ -70,6 +79,8 @@ term-by-term decomposition, the peer record for its category, and a costed farm 
         <th data-key="ageDays" class="num">Age (yrs)</th>
         <th data-key="peer" class="num">Peer record</th>
         <th data-key="implied_value_usd" class="num">Implied value</th>
+        <th data-key="ev_usd" class="num">Expected value</th>
+        <th data-key="rank_lo" class="num">Rank range</th>
         <th data-key="verdict">Verdict</th>
       </tr>
     </thead>

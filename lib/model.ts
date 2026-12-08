@@ -1,7 +1,11 @@
 // Token Radar model: fits log10(market cap) on log-features of already-traded
-// protocols, then prices pre-token protocols with the same equation plus a
-// shrunken per-category offset. Pure Node standard library, deterministic:
-// every ordering below is either snapshot order or an explicit slug tiebreak.
+// protocols — TVL, a quadratic size-curve term, age and chain count — then
+// prices pre-token protocols with the same equation plus a strongly shrunken
+// per-category offset. Each board row also carries an odds-weighted expected
+// value (implied value x Laplace-smoothed peer launch share, net of the farm
+// plan's cost) and a bootstrap rank range. Pure Node standard library,
+// deterministic: every ordering below is either snapshot order or an explicit
+// slug tiebreak, and the bootstrap uses a fixed-seed PRNG.
 
 import { createHash } from "node:crypto";
 
@@ -94,15 +98,21 @@ function clip(x: number, lo: number, hi: number): number {
 export function feats(p: Proto, ctx: Ctx, growth: boolean): number[] {
   const age = ageDays(p, ctx.asOf);
   const ageImp = age === null ? ctx.medAge : age;
+  const logTvl = Math.log10(p.tvl_usd as number);
+  // Quadratic size-curve term: the TVL-to-value relation bends at the top of
+  // the size range, and a centred square term lets the fit follow that bend
+  // instead of extrapolating one straight slope through the giants.
+  const sizeCurve = (logTvl - 7.5) * (logTvl - 7.5);
   const base = [
     1,
-    Math.log10(p.tvl_usd as number),
+    logTvl,
+    sizeCurve,
     Math.log10(Math.max(ageImp, 1)),
     Math.log10(p.chains.length),
   ];
   if (!growth) return base;
   const g = clip(p.change_7d === null ? ctx.medChg : p.change_7d, -60, 120);
-  return [base[0], base[1], g, base[2], base[3]];
+  return [base[0], base[1], base[2], g, base[3], base[4]];
 }
 
 // Solve (X'X + 1e-8 I) w = X'y by Gaussian elimination with partial pivoting.
@@ -161,7 +171,12 @@ export function fit(train: Proto[], ctx: Ctx, growth: boolean): Fitted {
     if (!ctx.bigcats.has(c)) continue;
     const rs = residByCat.get(c) as number[];
     const mean = rs.reduce((s, v) => s + v, 0) / rs.length;
-    offsets[c] = mean * (rs.length / (rs.length + 4));
+    // Shrinkage n/(n+12): with only ~128 training rows, most categories rest
+    // on a handful of protocols, and the earlier gentler shrinkage (n+4) let
+    // small-category noise leak into prices. The stronger pull toward zero
+    // was kept only because it improved BOTH held-out folds and the
+    // walk-forward split against the gentler setting.
+    offsets[c] = mean * (rs.length / (rs.length + 12));
   }
   const y2 = train.map((p, i) => y[i] - (offsets[p.category] ?? 0));
   const weights = ols(X, y2);
@@ -366,6 +381,53 @@ export function farmSteps(p: Proto, peer: PeerRec, implied: number, verdict: str
   ];
 }
 
+// Deterministic PRNG (mulberry32) so bootstrap output is byte-identical
+// across repeated runs on the same snapshot.
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Bootstrap rank ranges: refit the model on resampled training pools and
+// record where each target protocol lands. The 10th-90th percentile band is
+// the board's honest uncertainty about a row's rank — a point rank alone
+// would claim precision the fit does not have.
+export function bootstrapRankRanges(
+  train: Proto[],
+  ctx: Ctx,
+  targets: Proto[],
+  rounds: number,
+): { lo: number; hi: number }[] {
+  const rand = mulberry32(20261114);
+  const rankLists: number[][] = targets.map(() => []);
+  for (let b = 0; b < rounds; b++) {
+    const sample: Proto[] = [];
+    for (let i = 0; i < train.length; i++) {
+      sample.push(train[Math.floor(rand() * train.length)]);
+    }
+    const m = fit(sample, ctx, false);
+    const preds = targets.map((p) => predict(p, m, ctx));
+    const order = targets
+      .map((_, i) => i)
+      .sort((x, y) => preds[y] - preds[x] || (targets[x].slug < targets[y].slug ? -1 : 1));
+    order.forEach((ti, pos) => {
+      rankLists[ti].push(pos + 1);
+    });
+  }
+  return rankLists.map((rs) => {
+    const s = [...rs].sort((a, b) => a - b);
+    const lo = s[Math.min(s.length - 1, Math.floor(0.1 * s.length))];
+    const hi = s[Math.min(s.length - 1, Math.floor(0.9 * s.length))];
+    return { lo, hi };
+  });
+}
+
 export interface BoardRow {
   slug: string;
   name: string;
@@ -377,8 +439,12 @@ export interface BoardRow {
   ageDays: number | null;
   watchlist: boolean;
   peer: PeerRec;
-  terms: { intercept: number; tvlTerm: number; ageTerm: number; chainsTerm: number; catOffset: number };
+  terms: { intercept: number; tvlTerm: number; quadTerm: number; ageTerm: number; chainsTerm: number; catOffset: number };
   implied_value_usd: number;
+  ev_usd: number;
+  net_ev_usd: number;
+  rank_lo: number;
+  rank_hi: number;
   verdict: string;
   costs: Costs;
   farm_steps: string[];
@@ -416,16 +482,20 @@ export function buildBoard(snap: Snapshot): Board {
   const validation = runValidation(train, ctx);
   const table = peerTable(snap);
   const watch = new Set(snap.watchlist);
+  const eligible = snap.protocols.filter((p) => isEligible(p));
+  const ranges = bootstrapRankRanges(train, ctx, eligible, 120);
   const rows: BoardRow[] = [];
-  for (const p of snap.protocols) {
-    if (!isEligible(p)) continue;
+  eligible.forEach((p, idx) => {
     const peer = peerFor(p.category, table);
     const implied = Math.max(1, Math.round(predict(p, model, ctx)));
     const verdict = verdictFor(implied, peer.share);
     const costs = costsFor(p);
     const age = ageDays(p, snap.as_of);
-    const ageImp = age === null ? ctx.medAge : age;
     const f = feats(p, ctx, false);
+    // Laplace-smoothed launch share: a category with 2 of 2 traded should not
+    // price a launch as certain, nor 0 of 30 as impossible.
+    const evShare = (peer.traded + 1) / (peer.total + 2);
+    const ev = Math.max(1, Math.round(implied * evShare));
     rows.push({
       slug: p.slug,
       name: p.name,
@@ -440,16 +510,21 @@ export function buildBoard(snap: Snapshot): Board {
       terms: {
         intercept: model.weights[0],
         tvlTerm: model.weights[1] * f[1],
-        ageTerm: model.weights[2] * f[2],
-        chainsTerm: model.weights[3] * f[3],
+        quadTerm: model.weights[2] * f[2],
+        ageTerm: model.weights[3] * f[3],
+        chainsTerm: model.weights[4] * f[4],
         catOffset: model.offsets[p.category] ?? 0,
       },
       implied_value_usd: implied,
+      ev_usd: ev,
+      net_ev_usd: ev - costs.total,
+      rank_lo: ranges[idx].lo,
+      rank_hi: ranges[idx].hi,
       verdict,
       costs,
       farm_steps: farmSteps(p, peer, implied, verdict, costs),
     });
-  }
+  });
   rows.sort((a, b) => b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1));
   rows.forEach((r, i) => {
     r.rank = i + 1;

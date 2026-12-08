@@ -1,6 +1,9 @@
 // Token Radar entry point: reads a snapshot, builds the board, self-checks
 // it, and writes board.json, data.js, the dashboard, screenshots and a
 // dossier into the output directory. Byte-identical across repeated runs.
+// The board prices pre-token protocols with a size-curve log-log fit, and
+// every row carries an odds-weighted expected value and a bootstrap rank
+// range alongside the implied value.
 
 import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -123,6 +126,15 @@ function main(): void {
   );
   console.log(`median implied=$${medImplied.toLocaleString("en-US")}`);
   console.log(`top row: #1 ${board.rows[0].slug} implied=$${board.rows[0].implied_value_usd.toLocaleString("en-US")}`);
+  const evSorted = board.rows.map((r) => r.ev_usd).sort((a, b) => a - b);
+  const evMid = Math.floor(evSorted.length / 2);
+  const medEv =
+    evSorted.length % 2 === 1 ? evSorted[evMid] : Math.round((evSorted[evMid - 1] + evSorted[evMid]) / 2);
+  const topEv = [...board.rows].sort((a, b) => b.ev_usd - a.ev_usd)[0];
+  console.log(`median expected value=$${medEv.toLocaleString("en-US")}`);
+  console.log(
+    `top expected value: ${topEv.slug} ev=$${topEv.ev_usd.toLocaleString("en-US")} net=$${topEv.net_ev_usd.toLocaleString("en-US")} rank range ${topEv.rank_lo}-${topEv.rank_hi}`,
+  );
 }
 
 main();

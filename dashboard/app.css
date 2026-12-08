@@ -89,6 +89,7 @@ tbody tr.selected { background: rgba(47, 230, 168, 0.12); }
 .slug { color: var(--muted); font-size: 12.5px; }
 .pos { color: var(--accent); }
 .neg { color: var(--red); }
+.range { color: var(--muted); white-space: nowrap; }
 
 .badge {
   display: inline-block; padding: 2px 9px; border-radius: 999px;
@@ -135,5 +136,6 @@ body.detail-focus .detail { margin-top: 4px; }
   .top, main { padding-left: 16px; padding-right: 16px; }
   .integrity, .kpis, .controls, .hint { margin-left: 16px; margin-right: 16px; }
   th:nth-child(3), td:nth-child(3) { display: none; }
+  th:nth-child(10), td:nth-child(10) { display: none; }
 }
 
